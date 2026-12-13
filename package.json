@@ -1,7 +1,7 @@
 {
   "name": "@paytrust/checkout-sdk",
   "version": "0.1.0",
-  "description": "SDK de checkout da PayTrust: campos de cartão em iframe isolado, tokenização em vários gateways no navegador, Pix e PayPal.",
+  "description": "SDK de checkout da PayTrust: cartão tokenizado nos campos do próprio gateway, Pix e PayPal. A PayTrust nunca recebe dados de cartão.",
   "private": true,
   "type": "module",
   "license": "UNLICENSED",

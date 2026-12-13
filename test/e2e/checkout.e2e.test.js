@@ -16,6 +16,7 @@ const API = process.env.PAYTRUST_API_URL || 'http://localhost:5035';
 const MOCK = 'http://localhost:4010';
 const STORE = 'http://localhost:4300';
 const CDN_ORIGIN = 'http://localhost:4400';
+const STORE_ORIGIN = STORE;
 const children = [];
 let browser;
 let merchant;
@@ -62,6 +63,7 @@ before(async () => {
     PAYTRUST_PUBLIC_KEY: merchant.publicKey,
     PAYTRUST_SECRET_KEY: merchant.secretKey,
     PAYTRUST_API_URL: API,
+    PAYTRUST_GATEWAYS_SIMULADOS: '1',
   });
   await waitFor(`${STORE}/config.js`);
   await waitFor(`${CDN_ORIGIN}/paytrust.js`);
@@ -80,15 +82,25 @@ async function openStore() {
   page.on('pageerror', (e) => console.error('[pageerror]', e.message));
   await page.goto(STORE);
   await page.waitForSelector('body[data-ready="true"]', { timeout: 20000 });
+  await page.evaluate(() => fetch('http://localhost:4010/__mock/reset', { method: 'POST' }));
   return page;
 }
 
+/** Preenche os campos do gateway em uso: inputs na página (Pagar.me/PagBank) ou os do Secure Fields (MP simulado). */
 async function fillCard(page, { number = '5555 5555 5555 4444', holder = 'ANA SOUZA', expiry = '12/30', cvc = '123' } = {}) {
-  const frame = page.frameLocator('.paytrust-panel--card iframe');
-  await frame.locator('#pt-number').fill(number);
-  await frame.locator('#pt-holder').fill(holder);
-  await frame.locator('#pt-expiry').fill(expiry);
-  await frame.locator('#pt-cvc').fill(cvc);
+  const gw = await page.getAttribute('body', 'data-card-gateway');
+  if (gw === 'mercadopago') {
+    await page.fill('[data-mp-field="cardNumber"]', number);
+    await page.fill('[id^="pt-mp-holder"]', holder);
+    await page.fill('[data-mp-field="expirationDate"]', expiry);
+    await page.fill('[data-mp-field="securityCode"]', cvc);
+  } else {
+    await page.fill(`#pt-${gw}-number`, number);
+    await page.fill(`#pt-${gw}-holder`, holder);
+    await page.fill(`#pt-${gw}-expiry`, expiry);
+    await page.fill(`#pt-${gw}-cvc`, cvc);
+  }
+  return gw;
 }
 
 async function pay(page, amount) {
@@ -110,10 +122,10 @@ const mockLog = async () => (await fetch(`${MOCK}/__mock/log`)).json();
 const getPayment = async (id) =>
   (await fetch(`${API}/v1/payments/${id}`, { headers: { Authorization: `Bearer ${merchant.secretKey}` } })).json();
 
-test('cartão aprovado: tokens dos dois gateways, número nunca chega na loja', async () => {
+test('cartão aprovado: campos do gateway mais barato, um token só, nada de cartão no servidor da loja', async () => {
   const page = await openStore();
   assert.equal(await page.getAttribute('body', 'data-methods'), 'card,pix');
-  await fillCard(page);
+  assert.equal(await fillCard(page), 'pagarme'); // Pagar.me é o mais barato nas taxas da loja de teste
   const before = (await storeLog()).length;
   const r = await pay(page, '150,90');
 
@@ -127,19 +139,17 @@ test('cartão aprovado: tokens dos dois gateways, número nunca chega na loja', 
   assert.equal(body.card.bin, '555555');
   assert.equal(body.card.last4, '4444');
   assert.equal(body.card.brand, 'mastercard');
+  assert.deepEqual(Object.keys(body.card.tokens), ['pagarme']);
   assert.ok(body.card.tokens.pagarme.token.startsWith('token_'));
-  assert.ok(body.card.tokens.mercadopago.token);
-  assert.equal(body.card.tokens.mercadopago.payment_method_id, 'master');
   const raw = JSON.stringify(body);
   assert.ok(!raw.includes('5555555555554444') && !raw.includes('5555 5555'), 'o servidor da loja recebeu o número do cartão');
   assert.ok(!/cvv|cvc|security_code|"123"/.test(raw), 'o servidor da loja recebeu o CVV');
-  assert.ok(!/exp|validade/i.test(raw.replace(/expires/g, '')), 'o servidor da loja recebeu a validade');
+  assert.ok(!/exp|validade/i.test(raw), 'o servidor da loja recebeu a validade');
 
-  // A tokenização saiu do iframe (origem da PayTrust), não da página da loja.
+  // O token foi gerado do navegador direto no gateway, e só nele.
   const log = await mockLog();
   const tokenCalls = log.log.filter((e) => e.path === '/pagarme/tokens' || e.path === '/mp/v1/card_tokens');
-  assert.ok(tokenCalls.length >= 2);
-  for (const c of tokenCalls) assert.equal(c.origin, CDN_ORIGIN);
+  assert.deepEqual(tokenCalls.map((c) => [c.path, c.origin]), [['/pagarme/tokens', STORE_ORIGIN]]);
 
   const payment = await getPayment(r.data.id);
   assert.equal(payment.gateway, 'pagarme');
@@ -147,44 +157,78 @@ test('cartão aprovado: tokens dos dois gateways, número nunca chega na loja', 
   await page.close();
 });
 
-test('fallback: Pagar.me falha e o Mercado Pago aprova com o próprio token', async () => {
+test('recusa temporária: "Tentar outro cartão" troca para o Mercado Pago, limpa o cartão e mantém o pedido', async () => {
   const page = await openStore();
   await fillCard(page, { number: '4111 1111 1111 1111' });
-  const r = await pay(page, '150,13');
-  assert.equal(r.className, 'ok', r.message);
+  const before = (await storeLog()).length;
+  const r = await pay(page, '150,05');
+  assert.equal(r.className, 'erro', r.message);
+  assert.equal(r.data.temporary, true);
+  assert.equal(r.data.nextCardGateway, 'mercadopago');
+  const declined = await getPayment(r.data.payment.id);
+  assert.equal(declined.status, 'declined');
+  assert.deepEqual(declined.attempts.map((a) => a.gateway), ['pagarme'], 'sem fallback automático de cartão');
 
-  const payment = await getPayment(r.data.id);
-  assert.equal(payment.status, 'paid');
-  assert.deepEqual(payment.attempts.map((a) => [a.gateway, a.status]), [
-    ['pagarme', 'error'],
-    ['mercadopago', 'paid'],
-  ]);
+  assert.ok(await page.isVisible('.paytrust-recovery-retry'));
+  assert.ok(await page.isVisible('.paytrust-recovery-pix'));
+  await page.click('.paytrust-recovery-retry');
+  await page.waitForSelector('body[data-card-gateway="mercadopago"]');
+  assert.equal(await page.$('#pt-pagarme-number'), null, 'campos do Pagar.me (e o cartão digitado) foram descartados');
+  assert.equal(await page.isVisible('.paytrust-recovery'), false);
+
+  await fillCard(page, { number: '4111 1111 1111 1111' });
+  await page.click('#pagar');
+  await page.waitForSelector('#mensagem.ok', { timeout: 30000 });
+  const paid = JSON.parse(await page.textContent('#resultado'));
+  assert.equal((await getPayment(paid.id)).gateway, 'mercadopago');
+
+  const sent = (await storeLog()).slice(before);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].order, sent[1].order, 'mesmo número de pedido nas duas tentativas');
+  assert.deepEqual(Object.keys(sent[1].body.card.tokens), ['mercadopago']);
   await page.close();
 });
 
-test('recusa por saldo insuficiente mostra mensagem e não tenta outro gateway', async () => {
+test('falha técnica: oferece outro cartão e Pix; com Pix fecha o mesmo pedido', async () => {
+  const page = await openStore();
+  await fillCard(page, { number: '4111 1111 1111 1111' });
+  const before = (await storeLog()).length;
+  const r = await pay(page, '150,13');
+  assert.equal(r.data.canRetryCard, true);
+  await page.click('.paytrust-recovery-pix');
+  assert.equal(await page.getAttribute('.paytrust-method[data-method="pix"]', 'aria-checked'), 'true');
+  await page.click('#pagar');
+  await page.waitForSelector('.paytrust-pix textarea');
+  const sent = (await storeLog()).slice(before);
+  assert.equal(sent[1].body.method, 'pix');
+  assert.equal(sent[0].order, sent[1].order);
+  await page.close();
+});
+
+test('recusa por saldo insuficiente: não oferece outro cartão, só Pix', async () => {
   const page = await openStore();
   await fillCard(page);
   const r = await pay(page, '150,51');
   assert.equal(r.className, 'erro');
   assert.match(r.message, /saldo ou limite/);
+  assert.equal(r.data.nextCardGateway, null);
+  assert.equal(r.data.canRetryCard, false);
+  assert.equal(await page.isVisible('.paytrust-recovery-retry'), false);
+  assert.ok(await page.isVisible('.paytrust-recovery-pix'));
   const payment = await getPayment(r.data.payment.id);
   assert.equal(payment.status, 'declined');
-  assert.equal(payment.attempts.length, 1);
   await page.close();
 });
 
-test('cartão inválido não sai do iframe', async () => {
+test('cartão inválido não chega ao gateway', async () => {
   const page = await openStore();
-  const tokenCallsBefore = (await mockLog()).log.filter((e) => e.path.endsWith('tokens')).length;
   await fillCard(page, { number: '4111 1111 1111 1112' });
   const r = await pay(page, '10,00');
   assert.equal(r.className, 'erro');
   assert.equal(r.data.code, 'invalid_card');
-  const after = (await mockLog()).log.filter((e) => e.path.endsWith('tokens')).length;
-  assert.equal(after, tokenCallsBefore);
-  const frame = page.frameLocator('.paytrust-panel--card iframe');
-  assert.match(await frame.locator('#pt-number-error').textContent(), /inválido/);
+  const calls = (await mockLog()).log.filter((e) => e.path.endsWith('tokens'));
+  assert.equal(calls.length, 0);
+  assert.match(await page.textContent('#pt-pagarme-number-error'), /inválido/);
   await page.close();
 });
 
@@ -202,17 +246,10 @@ test('Pix mostra QR Code e copia e cola, sem cartão', async () => {
   await page.close();
 });
 
-test('a página da loja não consegue ler os campos do iframe', async () => {
+test('campos do cartão não têm name: um <form> da loja não envia o cartão por engano', async () => {
   const page = await openStore();
-  await fillCard(page);
-  const leaked = await page.evaluate(() => {
-    const iframe = document.querySelector('.paytrust-panel--card iframe');
-    try {
-      return iframe.contentDocument?.querySelector('#pt-number')?.value ?? null;
-    } catch {
-      return null;
-    }
-  });
-  assert.equal(leaked, null);
+  const names = await page.$$eval('[data-paytrust-field]', (els) => els.map((e) => e.getAttribute('name')));
+  assert.equal(names.length, 4);
+  assert.ok(names.every((n) => n === null));
   await page.close();
 });

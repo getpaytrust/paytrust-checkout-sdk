@@ -1,10 +1,11 @@
 // Loja de exemplo para testar o SDK com sandbox (ou com os gateways simulados).
 //
 //   Loja (site + servidor da loja)  http://localhost:4300
-//   PayTrust "CDN" (SDK + iframe)   http://localhost:4400   <- outra origem, como em produção
+//   PayTrust "CDN" (paytrust.js)    http://localhost:4400
 //
-// Variáveis: PAYTRUST_PUBLIC_KEY (pk_test_...), PAYTRUST_SECRET_KEY (sk_test_...), PAYTRUST_API_URL.
-// Rode `npm run build -- --dev` (ou `npm run sandbox`, que já faz isso) antes.
+// Variáveis: PAYTRUST_PUBLIC_KEY (pk_test_...), PAYTRUST_SECRET_KEY (sk_test_...), PAYTRUST_API_URL,
+// PAYTRUST_GATEWAYS_SIMULADOS=1 para usar dev/mock-gateways.mjs (:4010) no lugar dos gateways reais.
+// Rode `npm run build` (ou `npm run sandbox`, que já faz isso) antes.
 import http from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, dirname } from 'node:path';
@@ -21,6 +22,7 @@ const CDN_PORT = Number(process.env.CDN_PORT || 4400);
 const apiUrl = process.env.PAYTRUST_API_URL || 'http://localhost:5035';
 const publicKey = process.env.PAYTRUST_PUBLIC_KEY;
 const secretKey = process.env.PAYTRUST_SECRET_KEY;
+const simulated = process.env.PAYTRUST_GATEWAYS_SIMULADOS === '1';
 if (!publicKey || !secretKey) {
   console.error('Defina PAYTRUST_PUBLIC_KEY e PAYTRUST_SECRET_KEY (painel da PayTrust > Chaves de API, modo teste).');
   process.exit(1);
@@ -72,7 +74,10 @@ http
     try {
       if (req.method === 'GET' && url.pathname === '/config.js') {
         res.writeHead(200, { 'Content-Type': 'text/javascript' });
-        return res.end(`window.SANDBOX=${JSON.stringify({ publicKey, apiUrl, frameUrl: `http://localhost:${CDN_PORT}/frame/v1/index.html` })};`);
+        const endpoints = simulated
+          ? { pagarme: 'http://localhost:4010/pagarme', mercadopagoScript: 'http://localhost:4010/mp/sdk.js', pagseguroScript: 'http://localhost:4010/pagseguro/sdk.js' }
+          : undefined;
+        return res.end(`window.SANDBOX=${JSON.stringify({ publicKey, apiUrl, sdkUrl: `http://localhost:${CDN_PORT}/paytrust.js`, endpoints })};`);
       }
       if (req.method === 'POST' && url.pathname === '/api/pedidos') {
         const body = await readBody(req);
@@ -84,13 +89,15 @@ http
       if (req.method === 'POST' && pay) {
         const order = orders.get(pay[1]);
         if (!order) return sendJson(res, 404, { message: 'Pedido não encontrado.' });
+        if (order.paid) return sendJson(res, 409, { code: 'order_already_paid', message: 'Este pedido já foi pago.' });
         const body = await readBody(req);
-        requestLog.push({ at: new Date().toISOString(), path: url.pathname, body });
+        requestLog.push({ at: new Date().toISOString(), path: url.pathname, order: pay[1], body });
         try {
           // Uma tentativa por clique: a mesma chave em retentativas de rede, uma nova a cada envio do comprador.
           const attempt = (order.attempts = (order.attempts ?? 0) + 1);
           const payment = await paytrust.createPayment(body, { amount: order.amount, idempotencyKey: `${pay[1]}-${attempt}` });
           order.paymentId = payment.id;
+          if (['paid', 'authorized'].includes(payment.status)) order.paid = true;
           return sendJson(res, 200, toBrowser(payment));
         } catch (err) {
           return sendJson(res, err.status && err.status < 500 ? err.status : 502, { code: err.code ?? 'paytrust_error', message: err.message, errors: err.errors });
@@ -109,13 +116,10 @@ http
   })
   .listen(STORE_PORT, () => console.log(`Loja de exemplo: http://localhost:${STORE_PORT}`));
 
-// "CDN" da PayTrust: SDK e iframe em outra origem.
+// "CDN" da PayTrust: o script do SDK.
 http
   .createServer((req, res) => {
     const url = new URL(req.url, `http://localhost:${CDN_PORT}`);
-    const headers = { 'Access-Control-Allow-Origin': '*' };
-    // Em produção o frame vai com estes cabeçalhos (frame-ancestors não funciona em <meta>).
-    if (url.pathname.startsWith('/frame/')) Object.assign(headers, { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer' });
-    serveFile(res, dist, url.pathname, headers);
+    serveFile(res, dist, url.pathname, { 'Access-Control-Allow-Origin': '*', 'X-Content-Type-Options': 'nosniff' });
   })
-  .listen(CDN_PORT, () => console.log(`SDK e iframe da PayTrust: http://localhost:${CDN_PORT}/paytrust.js`));
+  .listen(CDN_PORT, () => console.log(`SDK da PayTrust: http://localhost:${CDN_PORT}/paytrust.js${simulated ? ' (gateways simulados)' : ''}`));

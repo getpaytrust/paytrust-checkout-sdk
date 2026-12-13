@@ -1,47 +1,47 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { JSDOM } from 'jsdom';
-import { PayTrust, availableMethods } from '../../src/index.js';
+import { PayTrust, availableMethods, cardGatewayOrder } from '../../src/index.js';
+import { makeDom, type, fakeMercadoPago } from './helpers.js';
 
 const CONFIG = {
   mode: 'test',
+  card: { gateways: ['pagarme', 'mercadopago'] },
   gateways: [
-    { gateway: 'pagarme', public_values: { public_key: 'pk_test_pm' } },
     { gateway: 'mercadopago', public_values: { public_key: 'TEST' } },
+    { gateway: 'pagarme', public_values: { public_key: 'pk_test_pm' } },
     { gateway: 'paypal', public_values: {} },
   ],
 };
 
-class FakeBridge {
-  static last;
-  constructor(opts) {
-    this.opts = opts;
-    this.posts = [];
-    this.result = { ok: true, card: { bin: '555555', last4: '4444', brand: 'mastercard', holder_name: 'ANA', tokens: { pagarme: { token: 't1' } } }, failures: {} };
-    FakeBridge.last = this;
-  }
-  mount() {
-    return Promise.resolve();
-  }
-  post(type, payload) {
-    this.posts.push({ type, payload });
-  }
-  async tokenize(payload) {
-    this.tokenizePayload = payload;
-    return this.result;
-  }
-  destroy() {}
-}
-
-function make(options = {}, config = CONFIG) {
-  const dom = new JSDOM('<!doctype html><div id="c"></div>', { url: 'https://loja.example/checkout' });
-  const assigned = [];
-  const fetch = async () => ({ ok: true, status: 200, json: async () => config });
-  const client = PayTrust('pk_test_abc', { window: dom.window, fetch, Bridge: FakeBridge, apiUrl: 'https://api.test' });
+function make(options = {}, config = CONFIG, { tokenStatus = 200 } = {}) {
+  const dom = makeDom();
+  dom.window.MercadoPago = fakeMercadoPago();
+  const configCalls = [];
+  const fetch = async (url, init) => {
+    if (url.includes('/v1/checkout/config')) {
+      configCalls.push(url);
+      return { ok: true, status: 200, json: async () => config };
+    }
+    if (url.includes('/tokens')) return { ok: tokenStatus < 400, status: tokenStatus, json: async () => (tokenStatus < 400 ? { id: 'token_pm' } : {}) };
+    return { ok: false, status: 404, json: async () => ({}) };
+  };
+  const client = PayTrust('pk_test_abc', { window: dom.window, fetch, apiUrl: 'https://api.test' });
   const events = [];
-  const checkout = client.checkout({ createPayment: async (p) => ({ id: 'pay_1', method: p.method, status: 'paid' }), navigate: (u) => assigned.push(u), ...options });
-  for (const e of ['ready', 'success', 'error', 'pending', 'action', 'warning', 'method_change']) checkout.on(e, (x) => events.push([e, x]));
-  return { dom, checkout, events, assigned };
+  const navigated = [];
+  const checkout = client.checkout({
+    createPayment: async (p) => ({ id: 'pay_1', method: p.method, status: 'paid' }),
+    navigate: (u) => navigated.push(u),
+    ...options,
+  });
+  for (const e of ['ready', 'success', 'error', 'pending', 'action', 'warning', 'method_change', 'card_gateway']) checkout.on(e, (x) => events.push([e, x]));
+  const fillPagarme = (n = '5555555555554444') => {
+    const $ = (k) => dom.window.document.getElementById(`pt-pagarme-${k}`);
+    type(dom.window, $('number'), n);
+    type(dom.window, $('holder'), 'Ana Souza');
+    type(dom.window, $('expiry'), '12/30');
+    type(dom.window, $('cvc'), '123');
+  };
+  return { dom, checkout, events, navigated, fillPagarme, configCalls };
 }
 
 const customer = { name: 'Ana Souza', email: 'ana@example.com', document: '12345678909' };
@@ -50,55 +50,92 @@ test('recusa chave secreta no navegador', () => {
   assert.throws(() => PayTrust('sk_test_123'), /chave pública/);
 });
 
-test('métodos disponíveis vêm dos gateways conectados', () => {
+test('ordem do cartão vem da API, só com chave pública e respeitando a lista da loja', () => {
+  assert.deepEqual(cardGatewayOrder(CONFIG), ['pagarme', 'mercadopago']);
+  assert.deepEqual(cardGatewayOrder(CONFIG, ['mercadopago']), ['mercadopago']);
+  assert.deepEqual(cardGatewayOrder({ card: { gateways: ['pagseguro'] }, gateways: [{ gateway: 'pagseguro', public_values: {} }] }), []);
   assert.deepEqual(availableMethods(CONFIG), ['card', 'pix', 'paypal']);
-  assert.deepEqual(availableMethods({ gateways: [{ gateway: 'paypal' }] }), ['paypal']);
   assert.deepEqual(availableMethods({ gateways: [{ gateway: 'mercadopago', public_values: {} }] }), ['pix']);
 });
 
-test('monta, filtra métodos pedidos pela loja e avisa ready', async () => {
-  const { checkout, events, dom } = make({ methods: ['card', 'pix'] });
+test('monta com os campos do gateway mais barato e manda o valor para a API escolher', async () => {
+  const { checkout, events, dom, configCalls } = make({ methods: ['card', 'pix'], amount: 15090, installments: 3 });
   await checkout.mount('#c');
-  assert.deepEqual(events.find((e) => e[0] === 'ready')[1], { methods: ['card', 'pix'], mode: 'test' });
-  assert.equal(dom.window.document.querySelectorAll('.paytrust-method').length, 2);
-  assert.match(dom.window.document.querySelector('.paytrust-test-badge').textContent, /Modo teste/);
+  assert.equal(configCalls[0], 'https://api.test/v1/checkout/config?amount=15090&installments=3');
+  assert.deepEqual(events.find((e) => e[0] === 'ready')[1], { methods: ['card', 'pix'], mode: 'test', cardGateway: 'pagarme' });
+  assert.ok(dom.window.document.getElementById('pt-pagarme-number'));
+  assert.match(dom.window.document.querySelector('.paytrust-processor').textContent, /Pagar\.me/);
+  assert.equal(dom.window.document.querySelectorAll('iframe').length, 0);
 });
 
-test('cartão: manda à loja só tokens e dados não sensíveis, e emite success', async () => {
+test('cartão: payload com um token só, do gateway em uso', async () => {
   let payload;
-  const { checkout, events } = make({ createPayment: async (p) => ((payload = p), { id: 'pay_1', method: 'card', status: 'paid' }) });
+  const { checkout, events, fillPagarme } = make({ createPayment: async (p) => ((payload = p), { id: 'pay_1', method: 'card', status: 'paid' }) });
   await checkout.mount('#c');
+  fillPagarme();
   const r = await checkout.confirm({ customer, installments: 3 });
   assert.equal(r.status, 'paid');
-  assert.deepEqual(payload, { method: 'card', customer, installments: 3, card: FakeBridge.last.result.card });
-  assert.deepEqual(FakeBridge.last.tokenizePayload, { customer: { document: '12345678909' } });
+  assert.deepEqual(payload, {
+    method: 'card',
+    customer,
+    installments: 3,
+    card: { bin: '555555', last4: '4444', brand: 'mastercard', holder_name: 'ANA SOUZA', tokens: { pagarme: { token: 'token_pm' } } },
+  });
   assert.ok(events.some((e) => e[0] === 'success'));
 });
 
-test('cartão: recusa vira CheckoutError com mensagem amigável', async () => {
-  const { checkout, events } = make({
+test('falha técnica: erro aponta o próximo gateway e useNextCardGateway troca e limpa os campos', async () => {
+  const { checkout, dom, fillPagarme, events } = make({
+    createPayment: async () => ({ id: 'p', method: 'card', status: 'failed', failure_code: 'gateway_error', failure_category: 'technical' }),
+  });
+  await checkout.mount('#c');
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.gateway === 'pagarme' && e.nextCardGateway === 'mercadopago' && /processadores/.test(e.message));
+  assert.equal(await checkout.useNextCardGateway(), 'mercadopago');
+  assert.equal(checkout.cardGateway, 'mercadopago');
+  assert.equal(dom.window.document.getElementById('pt-pagarme-number'), null, 'campos antigos removidos');
+  assert.ok(dom.window.document.querySelector('[id^="pt-mp-holder"]'));
+  assert.ok(events.some((e) => e[0] === 'card_gateway' && e[1].gateway === 'mercadopago' && e[1].hostedFields));
+  await assert.rejects(checkout.useNextCardGateway(), (e) => e.code === 'no_next_card_gateway');
+});
+
+test('recusa do banco não oferece outro gateway', async () => {
+  const { checkout, fillPagarme } = make({
     createPayment: async () => ({ id: 'p', method: 'card', status: 'declined', failure_code: '51', failure_category: 'insufficient_funds' }),
   });
   await checkout.mount('#c');
-  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === '51' && /saldo ou limite/.test(e.message));
-  assert.ok(events.some((e) => e[0] === 'error'));
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === '51' && /saldo ou limite/.test(e.message) && e.nextCardGateway === null);
 });
 
-test('cartão: erro de validação no iframe não chama o servidor da loja', async () => {
+test('gateway que não gera token também pode trocar para o próximo', async () => {
+  const { checkout, fillPagarme } = make({}, CONFIG, { tokenStatus: 503 });
   let called = false;
-  const { checkout } = make({ createPayment: async () => ((called = true), {}) });
+  checkout.options.createPayment = async () => ((called = true), {});
   await checkout.mount('#c');
-  FakeBridge.last.result = { ok: false, error: { code: 'invalid_card', message: 'Confira os dados do cartão.', fields: { number: 'x' } } };
-  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === 'invalid_card' && e.fields.number === 'x');
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === 'tokenization_failed' && e.nextCardGateway === 'mercadopago');
   assert.equal(called, false);
 });
 
-test('cartão: tokenização parcial avisa com warning e segue', async () => {
-  const { checkout, events } = make();
+test('cartão inválido não chama o servidor da loja', async () => {
+  let called = false;
+  const { checkout, fillPagarme } = make({ createPayment: async () => ((called = true), {}) });
   await checkout.mount('#c');
-  FakeBridge.last.result.failures = { mercadopago: { code: 'timeout', message: 'lento' } };
-  await checkout.confirm({ customer });
-  assert.deepEqual(events.find((e) => e[0] === 'warning')[1].failures, { mercadopago: { code: 'timeout', message: 'lento' } });
+  fillPagarme('4111111111111112');
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === 'invalid_card' && e.nextCardGateway === null);
+  assert.equal(called, false);
+});
+
+test('se o script do 1º gateway não carrega, monta o próximo', async () => {
+  const { checkout, dom, events } = make({}, { ...CONFIG, card: { gateways: ['mercadopago', 'pagarme'] } });
+  delete dom.window.MercadoPago;
+  // Sem MercadoPago no window, o carregamento do script falha no jsdom (não executa scripts externos).
+  const mounting = checkout.mount('#c');
+  setTimeout(() => dom.window.document.querySelector('script[src*="mercadopago"]')?.onerror?.(), 5);
+  await mounting;
+  assert.equal(checkout.cardGateway, 'pagarme');
+  assert.ok(events.some((e) => e[0] === 'warning' && e[1].gateway === 'mercadopago'));
 });
 
 test('Pix: sem cartão, mostra QR e copia e cola, e acompanha até pago', async () => {
@@ -124,14 +161,14 @@ test('Pix: sem cartão, mostra QR e copia e cola, e acompanha até pago', async 
 
 test('PayPal: redireciona para a aprovação com return_url da página', async () => {
   let payload;
-  const { checkout, assigned, events } = make({
+  const { checkout, navigated, events } = make({
     createPayment: async (p) => ((payload = p), { id: 'pp', method: 'paypal', status: 'requires_action', action_url: 'https://www.sandbox.paypal.com/checkoutnow?token=X' }),
   });
   await checkout.mount('#c');
   checkout.selectMethod('paypal');
   await checkout.confirm({ customer });
   assert.equal(payload.paypal.return_url, 'https://loja.example/checkout');
-  assert.deepEqual(assigned, ['https://www.sandbox.paypal.com/checkoutnow?token=X']);
+  assert.deepEqual(navigated, ['https://www.sandbox.paypal.com/checkoutnow?token=X']);
   assert.ok(events.some((e) => e[0] === 'action'));
 });
 
@@ -140,19 +177,66 @@ test('sem gateway conectado: erro claro na montagem', async () => {
   await assert.rejects(checkout.mount('#c'), (e) => e.code === 'no_payment_methods');
 });
 
-test('createPayment que lança vira erro do checkout', async () => {
-  const { checkout } = make({ createPayment: async () => { throw Object.assign(new Error('pedido expirado'), { code: 'order_expired' }); } });
-  await checkout.mount('#c');
-  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === 'order_expired' && e.message === 'pedido expirado');
-});
-
 test('não deixa confirmar duas vezes ao mesmo tempo', async () => {
   let release;
-  const { checkout } = make({ createPayment: () => new Promise((r) => (release = () => r({ id: 'p', method: 'card', status: 'paid' }))) });
+  const { checkout } = make({ methods: ['pix'], createPayment: () => new Promise((r) => (release = () => r({ id: 'p', method: 'pix', status: 'paid' }))) });
   await checkout.mount('#c');
   const first = checkout.confirm({ customer });
   await new Promise((r) => setTimeout(r, 5));
   await assert.rejects(checkout.confirm({ customer }), (e) => e.code === 'busy');
   release();
   await first;
+});
+
+const THREE = {
+  ...CONFIG,
+  card: { gateways: ['pagarme', 'mercadopago', 'pagseguro'] },
+  gateways: [...CONFIG.gateways, { gateway: 'pagseguro', public_values: { public_key: 'PS' } }],
+};
+
+test('recusa reversível do emissor oferece outro cartão e Pix na própria tela', async () => {
+  const { checkout, dom, fillPagarme } = make({
+    createPayment: async () => ({ id: 'p', method: 'card', status: 'declined', failure_code: '05', failure_category: 'soft_decline' }),
+  });
+  await checkout.mount('#c');
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.temporary && e.canRetryCard && e.canUsePix);
+  const doc = dom.window.document;
+  assert.equal(doc.querySelector('.paytrust-recovery-retry').textContent, 'Tentar outro cartão');
+  assert.equal(doc.querySelector('.paytrust-recovery-pix').textContent, 'Pagar com Pix');
+  doc.querySelector('.paytrust-recovery-pix').click();
+  assert.equal(checkout.method, 'pix');
+  assert.equal(doc.querySelector('.paytrust-recovery'), null);
+});
+
+test('"Tentar outro cartão" só uma vez por pedido', async () => {
+  const { checkout, fillPagarme, dom } = make(
+    { createPayment: async () => ({ id: 'p', method: 'card', status: 'failed', failure_code: 'x', failure_category: 'technical' }) },
+    THREE,
+  );
+  dom.window.PagSeguro = { encryptCard: () => ({ hasErrors: false, encryptedCard: 'enc' }) };
+  await checkout.mount('#c');
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.canRetryCard);
+  await checkout.useNextCardGateway();
+  assert.equal(checkout.cardGateway, 'mercadopago');
+  type(dom.window, dom.window.document.querySelector('[id^="pt-mp-holder"]'), 'Ana');
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.temporary && !e.canRetryCard && e.nextCardGateway === null);
+  assert.equal(dom.window.document.querySelector('.paytrust-recovery-retry'), null);
+  assert.ok(dom.window.document.querySelector('.paytrust-recovery-pix'));
+});
+
+test('usa o próximo gateway indicado pela API no pagamento recusado', async () => {
+  const { checkout, fillPagarme, dom } = make(
+    { createPayment: async () => ({ id: 'p', method: 'card', status: 'failed', failure_category: 'technical', next_card_gateway: 'pagseguro' }) },
+    THREE,
+  );
+  dom.window.PagSeguro = { encryptCard: () => ({ hasErrors: false, encryptedCard: 'enc' }) };
+  await checkout.mount('#c');
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.nextCardGateway === 'pagseguro');
+  dom.window.document.querySelector('.paytrust-recovery-retry').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(checkout.cardGateway, 'pagseguro');
+  assert.equal(dom.window.document.getElementById('pt-pagseguro-number').value, '', 'cartão limpo');
 });
