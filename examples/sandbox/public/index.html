@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Loja de exemplo · Checkout PayTrust</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f5f7; color: #1d1d1f; margin: 0; }
+  main { max-width: 520px; margin: 40px auto; padding: 0 16px; }
+  .card { background: #fff; border-radius: 18px; padding: 24px; box-shadow: 0 1px 2px rgba(0,0,0,.04); margin-bottom: 16px; }
+  h1 { font-size: 28px; letter-spacing: -0.022em; margin: 0 0 4px; }
+  h2 { font-size: 17px; margin: 0 0 14px; }
+  .muted { color: #6e6e73; font-size: 14px; margin: 0; }
+  .grid { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 12px; }
+  .grid .full { grid-column: 1 / -1; }
+  label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; color: #6e6e73; }
+  input, select { min-width: 0; width: 100%; font: inherit; font-size: 16px; padding: 12px 14px; border: 1px solid #d2d2d7; border-radius: 10px; color: #1d1d1f; background: #fff; }
+  button#pagar { width: 100%; font: inherit; font-size: 17px; font-weight: 600; padding: 14px; border: 0; border-radius: 999px; background: #ff9308; color: #1d1d1f; cursor: pointer; margin-top: 8px; }
+  button#pagar:disabled { opacity: .6; cursor: default; }
+  #resultado { white-space: pre-wrap; font: 12px/1.5 ui-monospace, Menlo, monospace; background: #f5f5f7; border-radius: 10px; padding: 12px; display: none; }
+  #mensagem { font-size: 15px; margin: 12px 0 0; }
+  .ok { color: #1a7f37; } .erro { color: #d70015; }
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <h1>Loja de exemplo</h1>
+    <p class="muted">Pedido de <strong id="valor">R$ 150,90</strong>. Mude os centavos para testar: ,13 faz o 1º gateway falhar (fallback) e ,51 recusa por saldo.</p>
+    <label style="margin-top:12px">Valor do pedido (R$)
+      <input id="amount" value="150,90" inputmode="decimal">
+    </label>
+  </div>
+
+  <div class="card">
+    <h2>Seus dados</h2>
+    <div class="grid">
+      <label class="full">Nome completo <input id="nome" value="Ana Souza" autocomplete="name"></label>
+      <label class="full">E-mail <input id="email" value="ana@example.com" type="email" autocomplete="email"></label>
+      <label>CPF <input id="cpf" value="12345678909" inputmode="numeric"></label>
+      <label>Celular <input id="telefone" value="+5511988887777" autocomplete="tel"></label>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>Pagamento</h2>
+    <div id="checkout"></div>
+    <label id="parcelas-wrap" style="margin-top:12px">Parcelas
+      <select id="parcelas">
+        <option value="1">1x sem juros</option><option value="2">2x</option><option value="3">3x</option><option value="6">6x</option><option value="12">12x</option>
+      </select>
+    </label>
+    <button id="pagar" disabled>Pagar</button>
+    <p id="mensagem" role="status"></p>
+    <pre id="resultado"></pre>
+  </div>
+  <p class="muted">Cartões de teste: 4111 1111 1111 1111 (Visa), 5555 5555 5555 4444 (Mastercard), validade futura, CVV 123.</p>
+</main>
+
+<script src="/config.js"></script>
+<script>
+  // Carrega o SDK do "CDN" da PayTrust (outra origem).
+  const s = document.createElement('script');
+  s.src = window.SANDBOX.frameUrl.replace('/frame/v1/index.html', '/paytrust.js');
+  s.onload = iniciar;
+  document.head.append(s);
+
+  const $ = (id) => document.getElementById(id);
+  const reais = (c) => (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
+  const centavos = () => Math.round(Number($('amount').value.replace(/\./g, '').replace(',', '.')) * 100);
+  $('amount').addEventListener('input', () => ($('valor').textContent = reais(centavos() || 0)));
+
+  function mostrar(texto, classe, dados) {
+    $('mensagem').textContent = texto;
+    $('mensagem').className = classe || '';
+    $('resultado').style.display = dados ? 'block' : 'none';
+    $('resultado').textContent = dados ? JSON.stringify(dados, null, 2) : '';
+  }
+
+  async function iniciar() {
+    const paytrust = PayTrust(window.SANDBOX.publicKey, { apiUrl: window.SANDBOX.apiUrl, frameUrl: window.SANDBOX.frameUrl });
+    let pedido = null;
+
+    const checkout = paytrust.checkout({
+      // O SDK chama esta função com tokens e dados não sensíveis. O servidor da loja põe o valor e fala com a PayTrust.
+      createPayment: async (payload) => {
+        const res = await fetch(`/api/pedidos/${pedido.id}/pagar`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const body = await res.json();
+        if (!res.ok) throw Object.assign(new Error(body.message || 'Erro ao criar o pagamento.'), { code: body.code });
+        return body;
+      },
+      getPayment: (id) => fetch(`/api/pagamentos/${id}`).then((r) => r.json()),
+      appearance: { focusColor: '#ff9308', borderRadius: '10px' },
+    });
+
+    checkout.on('ready', ({ methods, mode }) => {
+      $('pagar').disabled = false;
+      document.body.dataset.ready = 'true';
+      document.body.dataset.methods = methods.join(',');
+    });
+    checkout.on('method_change', ({ method }) => ($('parcelas-wrap').hidden = method !== 'card'));
+    checkout.on('change', (s) => document.body.dataset.cardComplete = String(s.complete));
+    checkout.on('success', ({ payment }) => mostrar(`Pagamento aprovado (${payment.status}).`, 'ok', payment));
+    checkout.on('pending', ({ payment }) => mostrar('Pix gerado. Pague com o app do banco.', '', payment));
+    checkout.on('error', (err) => mostrar(err.message, 'erro', { code: err.code, payment: err.payment, failures: err.failures }));
+    checkout.on('warning', (w) => console.warn('[loja] aviso do checkout', w));
+
+    await checkout.mount('#checkout');
+
+    $('pagar').addEventListener('click', async () => {
+      $('pagar').disabled = true;
+      mostrar('Processando...');
+      try {
+        const r = await fetch('/api/pedidos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: centavos() }) });
+        pedido = await r.json();
+        await checkout.confirm({
+          installments: Number($('parcelas').value),
+          customer: { name: $('nome').value, email: $('email').value, document: $('cpf').value, phone: $('telefone').value },
+        });
+      } catch {
+        /* o evento error já mostrou a mensagem */
+      } finally {
+        $('pagar').disabled = false;
+      }
+    });
+  }
+</script>
+</body>
+</html>
