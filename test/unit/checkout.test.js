@@ -228,7 +228,7 @@ test('"Tentar outro cartão" só uma vez por pedido', async () => {
 
 test('usa o próximo gateway indicado pela API no pagamento recusado', async () => {
   const { checkout, fillPagarme, dom } = make(
-    { createPayment: async () => ({ id: 'p', method: 'card', status: 'failed', failure_category: 'technical', next_card_gateway: 'pagseguro' }) },
+    { createPayment: async () => ({ id: 'p', method: 'card', status: 'failed', failure_category: 'technical', retry_allowed: true, next_card_gateway: 'pagseguro', pix_available: true }) },
     THREE,
   );
   dom.window.PagSeguro = { encryptCard: () => ({ hasErrors: false, encryptedCard: 'enc' }) };
@@ -239,4 +239,46 @@ test('usa o próximo gateway indicado pela API no pagamento recusado', async () 
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(checkout.cardGateway, 'pagseguro');
   assert.equal(dom.window.document.getElementById('pt-pagseguro-number').value, '', 'cartão limpo');
+});
+
+test('contrato da API: card.gateways com public_values e pix.available', () => {
+  const cfg = {
+    mode: 'test',
+    card: { gateways: [{ gateway: 'mercadopago', public_values: { public_key: 'TEST-x' } }, { gateway: 'pagarme', public_values: { public_key: 'pk_test_y' } }] },
+    pix: { available: false },
+    gateways: [{ gateway: 'mercadopago', public_values: {} }, { gateway: 'pagarme', public_values: {} }],
+  };
+  assert.deepEqual(cardGatewayOrder(cfg), ['mercadopago', 'pagarme']);
+  assert.deepEqual(availableMethods(cfg), ['card']);
+});
+
+test('API manda: retry_allowed=false não oferece outro cartão, pix_available=false esconde o Pix', async () => {
+  const { checkout, fillPagarme, dom } = make({
+    createPayment: async () => ({ id: 'p', method: 'card', status: 'processing', failure_category: 'technical', retry_allowed: false, pix_available: false }),
+  });
+  await checkout.mount('#c');
+  fillPagarme();
+  const r = await checkout.confirm({ customer });
+  assert.equal(r.status, 'processing');
+  const { checkout: c2, fillPagarme: f2, dom: d2 } = make({
+    createPayment: async () => ({ id: 'p', method: 'card', status: 'declined', failure_category: 'soft_decline', retry_allowed: false, pix_available: false }),
+  });
+  await c2.mount('#c');
+  f2();
+  await assert.rejects(c2.confirm({ customer }), (e) => e.temporary && !e.canRetryCard && !e.canUsePix);
+  assert.equal(d2.window.document.querySelector('.paytrust-recovery'), null);
+  assert.ok(dom);
+});
+
+test('409 da API sobre o pedido vira mensagem e desliga nova tentativa de cartão', async () => {
+  const { checkout, fillPagarme, dom } = make({
+    createPayment: async () => {
+      throw Object.assign(new Error('Conflict'), { code: 'card_retry_limit_reached' });
+    },
+  });
+  await checkout.mount('#c');
+  fillPagarme();
+  await assert.rejects(checkout.confirm({ customer }), (e) => e.code === 'card_retry_limit_reached' && /Pague com Pix/.test(e.message) && !e.canRetryCard && e.canUsePix);
+  assert.equal(dom.window.document.querySelector('.paytrust-recovery-retry'), null);
+  assert.ok(dom.window.document.querySelector('.paytrust-recovery-pix'));
 });

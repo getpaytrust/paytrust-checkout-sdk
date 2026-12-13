@@ -95,7 +95,7 @@ http
         try {
           // Uma tentativa por clique: a mesma chave em retentativas de rede, uma nova a cada envio do comprador.
           const attempt = (order.attempts = (order.attempts ?? 0) + 1);
-          const payment = await paytrust.createPayment(body, { amount: order.amount, idempotencyKey: `${pay[1]}-${attempt}` });
+          const payment = await paytrust.createPayment(body, { amount: order.amount, orderId: pay[1], idempotencyKey: `${pay[1]}-${attempt}` });
           order.paymentId = payment.id;
           if (['paid', 'authorized'].includes(payment.status)) order.paid = true;
           return sendJson(res, 200, toBrowser(payment));

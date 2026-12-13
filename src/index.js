@@ -9,7 +9,7 @@
 // O cartão é digitado nos campos do gateway escolhido pela PayTrust e vira token no próprio gateway.
 // A PayTrust (e o servidor da loja) recebem só o token e dados não sensíveis.
 
-import { Checkout, CheckoutError, availableMethods, cardGatewayOrder } from './checkout.js';
+import { Checkout, CheckoutError, availableMethods, cardGatewayOrder, cardGatewayEntries } from './checkout.js';
 import { DEFAULT_ENDPOINTS } from './gateways/index.js';
 
 /* global __PAYTRUST_API_URL__, __PAYTRUST_VERSION__ */
@@ -61,5 +61,5 @@ export function PayTrust(publicKey, options) {
 }
 
 PayTrust.version = VERSION;
-export { Checkout, CheckoutError, availableMethods, cardGatewayOrder };
+export { Checkout, CheckoutError, availableMethods, cardGatewayOrder, cardGatewayEntries };
 export default PayTrust;

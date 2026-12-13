@@ -20,6 +20,17 @@ const SWITCHABLE_CODES = new Set(['tokenization_failed', 'gateway_unavailable', 
 // Recusas temporárias. Saldo, recusa definitiva e fraude ficam de fora: as bandeiras cobram por retentativa.
 const TEMPORARY_CATEGORIES = new Set(['technical', 'soft_decline']);
 
+// Erros 409 da API sobre o pedido. Nenhum deles permite nova tentativa de cartão.
+const ORDER_MESSAGES = {
+  order_already_paid: 'Este pedido já foi pago.',
+  order_processing: 'Ainda estamos confirmando o pagamento anterior deste pedido. Aguarde antes de tentar de novo.',
+  order_in_progress: 'Já existe um pagamento em andamento para este pedido.',
+  card_retry_limit_reached: 'Este pedido já usou a nova tentativa com cartão. Pague com Pix.',
+  card_retry_not_allowed: 'A recusa anterior não permite nova tentativa com cartão. Pague com Pix.',
+  card_gateway_already_tried: 'Este processador já foi usado neste pedido. Pague com Pix.',
+};
+const ORDER_BLOCKERS = new Set(Object.keys(ORDER_MESSAGES));
+
 const DECLINE_MESSAGES = {
   insufficient_funds: 'Pagamento recusado por saldo ou limite insuficiente. Tente outro cartão.',
   hard_decline: 'O banco emissor recusou o pagamento. Use outro cartão ou fale com o banco.',
@@ -39,9 +50,16 @@ export class CheckoutError extends Error {
 
 /** Gateways de cartão na ordem da API (menor custo primeiro), só os que têm chave pública e que a loja permitiu. */
 export function cardGatewayOrder(config, allow) {
+  return cardGatewayEntries(config, allow).map((e) => e.gateway);
+}
+
+/** [{ gateway, public_values }] na ordem de custo. Aceita card.gateways como objetos (contrato atual) ou nomes. */
+export function cardGatewayEntries(config, allow) {
   const connected = new Map((config?.gateways ?? []).map((g) => [g.gateway, g.public_values ?? {}]));
   const ranked = config?.card?.gateways ?? Object.keys(CARD_GATEWAYS).filter((g) => connected.has(g));
-  return ranked.filter((g) => CARD_GATEWAYS[g] && connected.get(g)?.public_key && (!allow || allow.includes(g)));
+  return ranked
+    .map((e) => (typeof e === 'string' ? { gateway: e, public_values: connected.get(e) ?? {} } : { gateway: e.gateway, public_values: e.public_values ?? connected.get(e.gateway) ?? {} }))
+    .filter((e) => CARD_GATEWAYS[e.gateway] && e.public_values?.public_key && (!allow || allow.includes(e.gateway)));
 }
 
 /** Quais métodos a loja pode oferecer, a partir dos gateways conectados em GET /v1/checkout/config. */
@@ -49,7 +67,7 @@ export function availableMethods(config, { cardGateways } = {}) {
   const connected = new Map((config?.gateways ?? []).map((g) => [g.gateway, g.public_values ?? {}]));
   const out = [];
   if (cardGatewayOrder(config, cardGateways).length) out.push('card');
-  if (PIX_GATEWAYS.some((g) => connected.has(g))) out.push('pix');
+  if (config?.pix ? config.pix.available : PIX_GATEWAYS.some((g) => connected.has(g))) out.push('pix');
   if (connected.has('paypal')) out.push('paypal');
   return out;
 }
@@ -106,7 +124,8 @@ export class Checkout extends Emitter {
     this.config = config;
     this.mode = config.mode;
 
-    this.cardOrder = cardGatewayOrder(config, this.options.cardGateways);
+    this.cardEntries = cardGatewayEntries(config, this.options.cardGateways);
+    this.cardOrder = this.cardEntries.map((e) => e.gateway);
     this.cardIndex = 0;
     const offered = availableMethods(config, { cardGateways: this.options.cardGateways });
     this.methods = this.options.methods.filter((m) => offered.includes(m));
@@ -229,7 +248,7 @@ export class Checkout extends Emitter {
       this.cardAdapter = null;
       this.cardFields.textContent = '';
       this.state.card = { complete: false, empty: true, brand: null, errors: {} };
-      const publicValues = this.config.gateways.find((g) => g.gateway === id)?.public_values ?? {};
+      const publicValues = this.cardEntries[this.cardIndex].public_values;
       try {
         this.cardAdapter = await CARD_GATEWAYS[id].mount({
           container: this.cardFields,
@@ -275,11 +294,20 @@ export class Checkout extends Emitter {
     return id;
   }
 
-  _nextCardGatewayFor(payment) {
+  /**
+   * Próximo gateway para "Tentar outro cartão". A API é quem manda (retry_allowed / next_card_gateway:
+   * 1ª tentativa de cartão do pedido, recusa temporária, gateway ainda não usado). Sem esses campos,
+   * vale a regra local: recusa temporária e o próximo da ordem de custo.
+   */
+  _nextCardGatewayFor(error) {
     if (!this.hasNextCardGateway) return null;
-    const hinted = payment?.next_card_gateway;
-    if (hinted && this.cardOrder.indexOf(hinted) > this.cardIndex) return hinted;
-    return this.cardOrder[this.cardIndex + 1];
+    const p = error.payment;
+    if (p && typeof p.retry_allowed === 'boolean') {
+      if (!p.retry_allowed) return null;
+      const hinted = p.next_card_gateway;
+      return hinted && this.cardOrder.indexOf(hinted) > this.cardIndex ? hinted : null;
+    }
+    return error.temporary ? this.cardOrder[this.cardIndex + 1] : null;
   }
 
   _clearRecovery() {
@@ -291,7 +319,7 @@ export class Checkout extends Emitter {
   _renderRecovery(error) {
     this._clearRecovery();
     if (!this.options.showRecoveryOptions || !this.root) return;
-    const canPix = this.methods.includes('pix');
+    const canPix = error.canUsePix;
     if (!error.canRetryCard && !canPix) return;
     const doc = this.win.document;
     const box = doc.createElement('div');
@@ -355,7 +383,8 @@ export class Checkout extends Emitter {
       try {
         payment = await this.options.createPayment(payload);
       } catch (err) {
-        throw new CheckoutError(err?.code ?? 'create_payment_failed', err?.message || 'O servidor da loja não conseguiu criar o pagamento.', { cause: err });
+        const code = err?.code ?? 'create_payment_failed';
+        throw new CheckoutError(code, ORDER_MESSAGES[code] ?? (err?.message || 'O servidor da loja não conseguiu criar o pagamento.'), { cause: err });
       }
       if (!payment || typeof payment !== 'object' || !payment.status) {
         throw new CheckoutError('invalid_payment_response', 'createPayment precisa devolver o pagamento retornado pela API da PayTrust.');
@@ -366,12 +395,13 @@ export class Checkout extends Emitter {
       if (method === 'card') {
         error.gateway = this.cardGateway;
         error.temporary = SWITCHABLE_CODES.has(error.code) || TEMPORARY_CATEGORIES.has(error.category);
-        error.nextCardGateway = error.temporary ? this._nextCardGatewayFor(error.payment) : null;
+        error.nextCardGateway = ORDER_BLOCKERS.has(error.code) ? null : this._nextCardGatewayFor(error);
         error.canRetryCard = Boolean(error.nextCardGateway);
         this._nextHint = error.nextCardGateway;
-        if (error.code !== 'invalid_card') this._renderRecovery(error);
       }
-      error.canUsePix = this.methods.includes('pix') && method !== 'pix';
+      const pixAvailable = typeof error.payment?.pix_available === 'boolean' ? error.payment.pix_available : true;
+      error.canUsePix = this.methods.includes('pix') && method !== 'pix' && pixAvailable && !['order_already_paid', 'order_processing', 'order_in_progress'].includes(error.code);
+      if (method === 'card' && error.code !== 'invalid_card') this._renderRecovery(error);
       this.emit('error', error);
       throw error;
     } finally {

@@ -37,10 +37,15 @@ O token de cartão só vale no gateway que o gerou. Então **não existe fallbac
 
 "Tentar outro cartão":
 
-- troca os campos para o **próximo gateway** (o que a API indicar em `next_card_gateway` no pagamento recusado, ou o seguinte na ordem de custo);
+- só aparece quando a API permite: o pagamento recusado volta com `retry_allowed: true` e `next_card_gateway` (1ª tentativa de cartão do pedido, recusa `soft_decline` ou `technical`, nenhum outro pagamento do pedido em andamento, e um gateway de cartão ainda não usado). Contra uma API sem esses campos, o SDK aplica a mesma regra localmente;
+- troca os campos para o **próximo gateway** (o `next_card_gateway`);
 - **descarta o cartão digitado**: os campos antigos são destruídos e o comprador digita de novo (pode ser o mesmo cartão ou outro);
 - vale **uma vez por pedido** (`maxCardRetries`, padrão 1);
-- o **pedido continua o mesmo**. Cada envio é uma tentativa nova na API, com `Idempotency-Key` própria (veja o servidor abaixo).
+- o **pedido continua o mesmo**: o servidor da loja manda o mesmo `order_id` em todas as tentativas, cada uma com `Idempotency-Key` própria (veja o servidor abaixo).
+
+"Pagar com Pix" aparece em qualquer recusa enquanto a API disser `pix_available: true` (num timeout sem confirmação, o pagamento fica `processing` e nenhuma das duas opções aparece até a conciliação).
+
+Se a loja tentar algo que a API não permite no pedido, a API responde 409 e o SDK mostra a mensagem certa sem oferecer nova tentativa de cartão: `order_already_paid`, `order_processing`, `order_in_progress`, `card_retry_limit_reached`, `card_retry_not_allowed`, `card_gateway_already_tried`. Repasse o `code` da API no erro que o seu servidor devolve (o exemplo abaixo faz isso).
 
 Pix continua com fallback entre gateways na API (se um falhar ao gerar o QR, a API tenta o próximo).
 
@@ -93,7 +98,7 @@ Com bundler: `import PayTrust from '@paytrust/checkout-sdk'` (mesma API).
 
 ### 2. Servidor da loja (Node 18+)
 
-O valor **sempre** vem do seu banco, nunca do navegador. Use **uma `idempotencyKey` por tentativa** do mesmo pedido (`pedido-123-1`, `pedido-123-2`...): assim um clique duplo ou uma retentativa de rede não cobra duas vezes, e "Tentar outro cartão" ou "Pagar com Pix" viram pagamentos novos do mesmo pedido.
+O valor **sempre** vem do seu banco, nunca do navegador. Mande o **mesmo `orderId`** em todas as tentativas do pedido e **uma `idempotencyKey` por tentativa** (`pedido-123-1`, `pedido-123-2`...): um clique duplo ou uma retentativa de rede não cobra duas vezes, e "Tentar outro cartão" ou "Pagar com Pix" viram pagamentos novos do mesmo pedido.
 
 ```js
 import { createPayTrustServer, toBrowser } from '@paytrust/checkout-sdk/server';
@@ -107,6 +112,7 @@ app.post('/pedidos/:id/pagar', async (req, res) => {
   try {
     const payment = await paytrust.createPayment(req.body, {
       amount: pedido.totalEmCentavos,
+      orderId: pedido.id,
       idempotencyKey: `${pedido.id}-${tentativa}`,
     });
     await db.pedidos.salvarPagamento(pedido.id, payment.id, payment.status);
@@ -119,7 +125,7 @@ app.post('/pedidos/:id/pagar', async (req, res) => {
 app.get('/pagamentos/:id', async (req, res) => res.json(toBrowser(await paytrust.getPayment(req.params.id))));
 ```
 
-Outras linguagens: é um `POST /v1/payments` com `Authorization: Bearer sk_...` e `Idempotency-Key`, mandando o corpo do SDK mais `amount`. Contrato no README da API (`getpaytrust/paytrust.api`).
+Outras linguagens: é um `POST /v1/payments` com `Authorization: Bearer sk_...` e `Idempotency-Key`, mandando o corpo do SDK mais `amount` e `order_id`. Contrato no README da API (`getpaytrust/paytrust.api`).
 
 ### 3. Confirme pelo webhook
 
@@ -195,9 +201,9 @@ Recusa chaves `sk_`: a chave secreta nunca vai para o navegador.
 | `retry_card` | `{ gateway }`: o comprador escolheu "Tentar outro cartão" |
 | `warning` | `{ code, gateway?, message }`: ex. script de um gateway não carregou e o próximo foi usado |
 
-`CheckoutError` tem `code`, `message` (já em português para mostrar) e, quando couber: `payment`, `category` (`technical`, `soft_decline`, `insufficient_funds`, `hard_decline`, `fraud`), `fields`, `gateway`, `temporary`, `canRetryCard`, `nextCardGateway`, `canUsePix`.
+`CheckoutError` tem `code`, `message` (já em português para mostrar) e, quando couber: `payment` (com `order_id`, `retry_allowed`, `next_card_gateway`, `pix_available`), `category` (`technical`, `soft_decline`, `insufficient_funds`, `hard_decline`, `fraud`), `fields`, `gateway`, `temporary`, `canRetryCard`, `nextCardGateway`, `canUsePix`.
 
-Códigos mais comuns: `invalid_card`, `card_rejected`, `tokenization_failed`, `gateway_unavailable`, `invalid_public_key`, `config_unavailable`, `no_payment_methods`, `no_next_card_gateway`, `busy`, e o `failure_code` do pagamento recusado.
+Códigos mais comuns: `invalid_card`, `card_rejected`, `tokenization_failed`, `gateway_unavailable`, `invalid_public_key`, `config_unavailable`, `no_payment_methods`, `no_next_card_gateway`, `busy`, os 409 do pedido listados acima, e o `failure_code` do pagamento recusado.
 
 ## Segurança
 
