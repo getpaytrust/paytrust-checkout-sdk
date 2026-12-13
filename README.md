@@ -25,7 +25,25 @@ O número do cartão e o CVV nunca passam pelo site da loja nem pelos servidores
                                                              (escolhe o gateway, faz fallback)
 ```
 
-> Estado: MVP para revisão. O pacote **não está publicado no npm** e o iframe ainda não tem domínio de produção. Veja [Publicação](#publicação).
+> Estado: MVP. O pacote **não está publicado no npm** e o iframe ainda não tem domínio de produção. **A forma de aceitar cartão em produção ainda não foi decidida**: veja [Dois caminhos para o cartão](#dois-caminhos-para-o-cartão). O que está implementado hoje é o caminho A.
+
+## Dois caminhos para o cartão
+
+Decisão em aberto. Pix e PayPal funcionam igual nos dois caminhos; só o cartão muda.
+
+| | **A. Fallback de cartão (implementado)** | **B. Cartão em um gateway só** |
+| --- | --- | --- |
+| Onde o comprador digita | Iframe da PayTrust | Campos do próprio gateway (ex.: Secure Fields do Mercado Pago, SDK do PagBank) |
+| Tokens por pagamento | Um em cada gateway conectado | Um, só no gateway escolhido |
+| Fallback de cartão entre gateways | Sim (ex.: Pagar.me cai, Mercado Pago aprova) | Não. Se o gateway falhar, o comprador tenta de novo ou paga com Pix |
+| Fallback de Pix | Sim | Sim |
+| Roteamento por custo no cartão | Sim, a cada pagamento | Só na escolha do gateway de cartão da loja |
+| PCI DSS da PayTrust | **Prestadora de serviço no escopo** (avaliação SAQ D de prestador ou ROC, controles de deploy do iframe) antes de cartão real | Fora do escopo do cartão: quem toca no número é o gateway |
+| PCI DSS da loja | SAQ A | SAQ A |
+| Domínio do iframe da PayTrust | Necessário, e cada loja autoriza esse domínio na Pagar.me | Não precisa |
+| Para lançar | Domínio + avaliação PCI + sandboxes | Implementar o modo gateway único no SDK + sandboxes |
+
+O caminho A entrega o diferencial do produto (fallback e roteamento também no cartão), com custo e prazo de certificação. O caminho B lança sem certificação, mas o cartão perde o fallback. Dá para começar pelo B e migrar para o A depois da certificação, sem mudar a API: o payload continua o mesmo, só com um token em `card.tokens`.
 
 ## Integração em 3 passos
 
@@ -190,7 +208,7 @@ Como:
 
 - A loja fica no questionário mais simples (SAQ A), porque os campos estão num iframe de terceiro.
 - A PayTrust precisa de avaliação PCI DSS como prestadora (SAQ D de prestador ou ROC, conforme volume) antes de operar com cartão real, e de controles sobre o deploy do iframe (integridade dos arquivos, CSP, revisão de mudanças, monitoramento).
-- Alternativa mais leve, se a avaliação atrasar: um modo "gateway único" usando os campos do próprio gateway (sem fallback de cartão). Não está neste MVP.
+- Sem a avaliação, a saída é o caminho B de [Dois caminhos para o cartão](#dois-caminhos-para-o-cartão) (campos do próprio gateway, sem fallback de cartão). Ainda não implementado.
 
 Cabeçalhos para o host do iframe em produção (não dá para pôr no `<meta>`): `Content-Security-Policy: frame-ancestors https:` (ou a lista de lojas), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Strict-Transport-Security`, e cache com versão (`/frame/v1/`).
 
@@ -231,7 +249,7 @@ Sobe PostgreSQL (Docker), a API apontando para o simulador e roda `npm run test:
 
 ## Publicação
 
-Ainda não feito, depende de decisão:
+Ainda não feito. Depende da escolha entre os [dois caminhos](#dois-caminhos-para-o-cartão); os passos abaixo valem para o caminho A:
 
 1. Domínio do iframe e do script (ex.: `js.paytrust.com.br`) com os cabeçalhos acima.
 2. `PAYTRUST_API_URL=https://... PAYTRUST_FRAME_URL=https://.../frame/v1/index.html npm run build` e publicar `dist/`.
