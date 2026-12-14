@@ -1,5 +1,5 @@
-// Regras de cartão usadas dentro do iframe: detecção de bandeira, Luhn, validade e formatação.
-// Nada aqui sai do iframe com o número completo: só bandeira, BIN e últimos 4.
+// Regras dos campos de cartão que o SDK desenha (Pagar.me e PagBank): bandeira, Luhn, validade e formatação.
+// Para a loja e para a PayTrust só saem bandeira, BIN e últimos 4. O número vai direto para o gateway.
 
 /** Bandeiras na ordem de teste. Elo e Hipercard vêm antes de Visa/Master porque alguns BINs se sobrepõem. */
 export const BRANDS = [

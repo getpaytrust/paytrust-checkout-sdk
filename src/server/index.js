@@ -36,10 +36,11 @@ export function createPayTrustServer({ secretKey, apiUrl = 'http://localhost:503
     /**
      * Cria o pagamento a partir do payload do SDK.
      * @param {object} browserPayload o objeto que o SDK passou para createPayment.
-     * @param {object} order amount (centavos, do seu banco), idempotencyKey (ex.: id do pedido), e opcionais
+     * @param {object} order amount (centavos, do seu banco), orderId (o mesmo em todas as tentativas),
+     *   idempotencyKey (uma por tentativa, ex.: `${orderId}-${n}`), e opcionais
      *   items, statementDescriptor, capture, metadata extra.
      */
-    async createPayment(browserPayload, { amount, idempotencyKey, items, statementDescriptor, capture, metadata, description } = {}) {
+    async createPayment(browserPayload, { amount, idempotencyKey, orderId, items, statementDescriptor, capture, metadata, description } = {}) {
       if (!Number.isInteger(amount) || amount <= 0) throw new Error('amount precisa ser o valor do pedido em centavos, vindo do seu servidor.');
       if (!idempotencyKey) throw new Error('idempotencyKey é obrigatório (use o id do pedido) para nunca cobrar duas vezes.');
       const clean = Object.fromEntries(Object.entries(browserPayload ?? {}).filter(([k]) => ALLOWED_FROM_BROWSER.includes(k)));
@@ -47,6 +48,8 @@ export function createPayTrustServer({ secretKey, apiUrl = 'http://localhost:503
         ...clean,
         amount,
         currency: 'BRL',
+        // Mesmo order_id em todas as tentativas do pedido; a API controla a nova tentativa de cartão por ele.
+        ...(orderId ? { order_id: String(orderId) } : {}),
         ...(items ? { items } : {}),
         ...(statementDescriptor ? { statement_descriptor: statementDescriptor } : {}),
         ...(capture === undefined ? {} : { capture }),
@@ -71,6 +74,6 @@ export function createPayTrustServer({ secretKey, apiUrl = 'http://localhost:503
 /** Versão segura do pagamento para devolver ao navegador (sem tentativas internas nem metadados da loja). */
 export function toBrowser(payment) {
   if (!payment) return payment;
-  const { id, status, method, amount, currency, installments, pix, action_url, failure_code, failure_category, mode } = payment;
-  return { id, status, method, amount, currency, installments, pix, action_url, failure_code, failure_category, mode };
+  const { id, order_id, status, method, amount, currency, installments, pix, action_url, failure_code, failure_category, mode, retry_allowed, next_card_gateway, pix_available } = payment;
+  return { id, order_id, status, method, amount, currency, installments, pix, action_url, failure_code, failure_category, mode, retry_allowed, next_card_gateway, pix_available };
 }

@@ -1,13 +1,14 @@
 // Gateways simulados para desenvolvimento e para o teste de ponta a ponta, sem credenciais de sandbox.
 // Cobre os dois lados:
-//   - navegador (iframe): tokenização Pagar.me (/pagarme/tokens), Mercado Pago (/mp/v1/card_tokens,
-//     /mp/v1/payment_methods/search) e um SDK falso do PagBank (/pagseguro/sdk.js);
+//   - navegador: tokenização Pagar.me (/pagarme/tokens), SDK falso do Mercado Pago com a forma do
+//     Secure Fields (/mp/sdk.js, que chama /mp/v1/card_tokens) e SDK falso do PagBank (/pagseguro/sdk.js);
 //   - API da PayTrust: cobranças Pagar.me (/pagarme/orders) e Mercado Pago (/mp/v1/payments),
 //     compatível com rodar-local/mock-gateways.mjs do projeto.
 //
 // Regras do simulador (centavos do valor, como no simulador da API):
-//   ,13 -> Pagar.me com erro técnico (a PayTrust faz fallback para o próximo gateway)
-//   ,51 -> recusa por saldo insuficiente (sem fallback)
+//   ,13 -> Pagar.me com erro técnico (recusa temporária)
+//   ,05 -> Pagar.me recusa reversível do emissor (código 05, recusa temporária)
+//   ,51 -> recusa por saldo insuficiente (definitiva)
 //   resto -> aprovado
 // Tokens são de uso único: reusar um token devolve erro, como nos gateways reais.
 //
@@ -43,6 +44,31 @@ const luhn = (d) => {
   }
   return d.length >= 12 && s % 10 === 0;
 };
+
+// SDK falso do Mercado Pago com a mesma forma do Secure Fields (fields.create/mount/on, fields.createCardToken,
+// getPaymentMethods). No real, os campos são iframes do MP; aqui são inputs comuns para o teste.
+const MERCADOPAGO_SDK = `(function(){
+var BASE=document.currentScript.src.split('/sdk.js')[0];
+window.MercadoPago=function(pk){
+  var els={};
+  function field(type,opts){var h={};return{
+    mount:function(id){var i=document.createElement('input');i.setAttribute('data-mp-field',type);i.placeholder=(opts&&opts.placeholder)||'';
+      i.style.cssText='border:0;outline:0;width:100%;height:100%;font:inherit;background:transparent';
+      i.addEventListener('input',function(){var d=i.value.replace(/\\D/g,'');
+        if(type==='cardNumber'&&h.binChange)h.binChange({bin:d.length>=6?d.slice(0,8):null});
+        if(h.validityChange)h.validityChange({errorMessages:d.length>=(type==='cardNumber'?13:3)?[]:[{message:'inválido'}]});});
+      document.getElementById(id).append(i);els[type]=i;return this;},
+    on:function(e,cb){h[e]=cb;return this;},unmount:function(){els[type]&&els[type].remove();},focus:function(){els[type]&&els[type].focus();}};}
+  return{
+    fields:{create:field,createCardToken:function(d){
+      var exp=(els.expirationDate.value||'').replace(/\\D/g,'');
+      return fetch(BASE+'/v1/card_tokens?public_key='+encodeURIComponent(pk),{method:'POST',headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({card_number:els.cardNumber.value.replace(/\\D/g,''),security_code:els.securityCode.value,expiration_month:+exp.slice(0,2),expiration_year:2000+(+exp.slice(2,4)),
+          cardholder:{name:d.cardholderName,identification:{type:d.identificationType,number:d.identificationNumber}}})})
+        .then(function(r){return r.json().then(function(j){if(!r.ok)throw j.cause||[{message:j.message}];return j;});});}},
+    getPaymentMethods:function(q){return fetch(BASE+'/v1/payment_methods/search?public_key='+encodeURIComponent(pk)+'&bins='+q.bin).then(function(r){return r.json();});}
+  };
+};})();`;
 
 const PAGSEGURO_SDK = `window.PagSeguro={encryptCard:function(c){
   var n=String(c.number||'').replace(/\\D/g,'');
@@ -117,6 +143,7 @@ http
         const b = brandOf(bin);
         return send(200, { results: [{ id: b === 'mastercard' ? 'master' : b, payment_type_id: 'credit_card', issuer: { id: 24 } }] });
       }
+      if (path === '/mp/sdk.js') return send(200, MERCADOPAGO_SDK, 'application/javascript');
       if (path === '/pagseguro/sdk.js') return send(200, PAGSEGURO_SDK, 'application/javascript');
 
       // --- API da PayTrust: cobranças ---
@@ -137,6 +164,7 @@ http
         const cents = amount % 100;
         if (pix) charge = { id: `ch_${n}`, status: 'pending', last_transaction: { status: 'waiting_payment', qr_code: '00020101021226820014br.gov.bcb.pix2560pix.example/qr/demo', qr_code_url: 'https://example.com/qr.png', expires_at: new Date(Date.now() + 3600e3).toISOString() } };
         else if (cents === 13) charge = { id: `ch_${n}`, status: 'failed', last_transaction: { status: 'with_error', gateway_response: { code: '500', errors: [{ message: 'Adquirente indisponível' }] } } };
+        else if (cents === 5) charge = { id: `ch_${n}`, status: 'failed', last_transaction: { status: 'not_authorized', acquirer_return_code: '05', acquirer_message: 'Não autorizada' } };
         else if (cents === 51) charge = { id: `ch_${n}`, status: 'failed', last_transaction: { status: 'not_authorized', acquirer_return_code: '51', acquirer_message: 'Saldo insuficiente' } };
         else charge = { id: `ch_${n}`, status: 'paid', paid_amount: amount, last_transaction: { status: 'captured', acquirer_return_code: '00' } };
         return send(200, { id: `or_${n}`, status: charge.status, charges: [charge] });

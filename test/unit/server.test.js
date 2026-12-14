@@ -21,12 +21,13 @@ test('valor do pedido vem do servidor; campos extras do navegador são descartad
   const pt = createPayTrustServer({ secretKey: 'sk_test_abc', apiUrl: 'https://api.test/', fetch });
   await pt.createPayment(
     { method: 'card', amount: 1, capture: false, card: { tokens: { pagarme: { token: 't' } } }, customer: { name: 'A' }, evil: true },
-    { amount: 15090, idempotencyKey: 'pedido-1' },
+    { amount: 15090, orderId: 'pedido-1', idempotencyKey: 'pedido-1-2' },
   );
   const c = fetch.calls[0];
   assert.equal(c.url, 'https://api.test/v1/payments');
   assert.equal(c.init.headers.Authorization, 'Bearer sk_test_abc');
-  assert.equal(c.init.headers['Idempotency-Key'], 'pedido-1');
+  assert.equal(c.init.headers['Idempotency-Key'], 'pedido-1-2');
+  assert.equal(c.body.order_id, 'pedido-1');
   assert.equal(c.body.amount, 15090);
   assert.equal(c.body.capture, undefined);
   assert.equal(c.body.evil, undefined);
@@ -46,6 +47,7 @@ test('erro da API vira PayTrustApiError com code', async () => {
 });
 
 test('toBrowser tira tentativas e metadados internos', () => {
-  const out = toBrowser({ id: 'p', status: 'paid', attempts: [{}], gateway_payment_id: 'g', metadata: { a: 1 }, pix: null });
-  assert.deepEqual(Object.keys(out).sort(), ['action_url', 'amount', 'currency', 'failure_category', 'failure_code', 'id', 'installments', 'method', 'mode', 'pix', 'status']);
+  const out = toBrowser({ id: 'p', status: 'paid', attempts: [{}], gateway_payment_id: 'g', metadata: { a: 1 }, pix: null, retry_allowed: false });
+  assert.deepEqual(Object.keys(out).sort(), ['action_url', 'amount', 'currency', 'failure_category', 'failure_code', 'id', 'installments', 'method', 'mode', 'next_card_gateway', 'order_id', 'pix', 'pix_available', 'retry_allowed', 'status']);
+  assert.equal(out.attempts, undefined);
 });

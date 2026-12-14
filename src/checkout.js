@@ -1,14 +1,35 @@
-// Checkout montado no site da loja: escolha do método, iframe de cartão, Pix e PayPal.
+// Checkout montado no site da loja: escolha do método, campos de cartão do gateway escolhido, Pix e PayPal.
+//
+// Cartão (sem PCI para a PayTrust): a API diz qual gateway é o mais barato para esta loja. O SDK mostra
+// os campos DESSE gateway (Secure Fields do Mercado Pago, ou campos na página + tokenização direta no
+// gateway para Pagar.me e PagBank) e manda para a loja só o token. Como o token vale só naquele
+// gateway, não há fallback automático de cartão. Em recusa temporária (instabilidade do gateway ou
+// recusa reversível do emissor) o checkout oferece "Tentar outro cartão" (campos do próximo gateway,
+// cartão digitado de novo, no máximo uma vez por pedido) e "Pagar com Pix".
 
-import { FrameBridge } from './bridge.js';
-import { ToFrame } from './shared/protocol.js';
+import { CARD_GATEWAYS, GatewayError } from './gateways/index.js';
 import { Emitter } from './emitter.js';
-import { injectStyles } from './styles.js';
+import { applyAppearance, injectStyles } from './styles.js';
 
-const CARD_GATEWAYS = ['pagarme', 'mercadopago', 'pagseguro'];
 const PIX_GATEWAYS = ['pagarme', 'mercadopago', 'pagseguro'];
 
 const METHOD_LABELS = { card: 'Cartão de crédito', pix: 'Pix', paypal: 'PayPal' };
+
+// Falhas em que o gateway nem chegou a decidir: dá para tentar em outro.
+const SWITCHABLE_CODES = new Set(['tokenization_failed', 'gateway_unavailable', 'timeout', 'network_error']);
+// Recusas temporárias. Saldo, recusa definitiva e fraude ficam de fora: as bandeiras cobram por retentativa.
+const TEMPORARY_CATEGORIES = new Set(['technical', 'soft_decline']);
+
+// Erros 409 da API sobre o pedido. Nenhum deles permite nova tentativa de cartão.
+const ORDER_MESSAGES = {
+  order_already_paid: 'Este pedido já foi pago.',
+  order_processing: 'Ainda estamos confirmando o pagamento anterior deste pedido. Aguarde antes de tentar de novo.',
+  order_in_progress: 'Já existe um pagamento em andamento para este pedido.',
+  card_retry_limit_reached: 'Este pedido já usou a nova tentativa com cartão. Pague com Pix.',
+  card_retry_not_allowed: 'A recusa anterior não permite nova tentativa com cartão. Pague com Pix.',
+  card_gateway_already_tried: 'Este processador já foi usado neste pedido. Pague com Pix.',
+};
+const ORDER_BLOCKERS = new Set(Object.keys(ORDER_MESSAGES));
 
 const DECLINE_MESSAGES = {
   insufficient_funds: 'Pagamento recusado por saldo ou limite insuficiente. Tente outro cartão.',
@@ -27,12 +48,26 @@ export class CheckoutError extends Error {
   }
 }
 
+/** Gateways de cartão na ordem da API (menor custo primeiro), só os que têm chave pública e que a loja permitiu. */
+export function cardGatewayOrder(config, allow) {
+  return cardGatewayEntries(config, allow).map((e) => e.gateway);
+}
+
+/** [{ gateway, public_values }] na ordem de custo. Aceita card.gateways como objetos (contrato atual) ou nomes. */
+export function cardGatewayEntries(config, allow) {
+  const connected = new Map((config?.gateways ?? []).map((g) => [g.gateway, g.public_values ?? {}]));
+  const ranked = config?.card?.gateways ?? Object.keys(CARD_GATEWAYS).filter((g) => connected.has(g));
+  return ranked
+    .map((e) => (typeof e === 'string' ? { gateway: e, public_values: connected.get(e) ?? {} } : { gateway: e.gateway, public_values: e.public_values ?? connected.get(e.gateway) ?? {} }))
+    .filter((e) => CARD_GATEWAYS[e.gateway] && e.public_values?.public_key && (!allow || allow.includes(e.gateway)));
+}
+
 /** Quais métodos a loja pode oferecer, a partir dos gateways conectados em GET /v1/checkout/config. */
-export function availableMethods(config) {
+export function availableMethods(config, { cardGateways } = {}) {
   const connected = new Map((config?.gateways ?? []).map((g) => [g.gateway, g.public_values ?? {}]));
   const out = [];
-  if (CARD_GATEWAYS.some((g) => connected.get(g)?.public_key)) out.push('card');
-  if (PIX_GATEWAYS.some((g) => connected.has(g))) out.push('pix');
+  if (cardGatewayOrder(config, cardGateways).length) out.push('card');
+  if (config?.pix ? config.pix.available : PIX_GATEWAYS.some((g) => connected.has(g))) out.push('pix');
   if (connected.has('paypal')) out.push('paypal');
   return out;
 }
@@ -47,12 +82,15 @@ export class Checkout extends Emitter {
     this.options = {
       methods: ['card', 'pix', 'paypal'],
       redirect: true,
+      maxCardRetries: 1,
+      showRecoveryOptions: true,
       pixPollIntervalMs: 3000,
       pixPollTimeoutMs: 15 * 60 * 1000,
       ...options,
     };
     this.win = client.window;
     this.state = { method: null, card: { complete: false, empty: true, brand: null, errors: {} }, busy: false };
+    this.cardRetriesUsed = 0;
     this.methods = [];
   }
 
@@ -70,12 +108,13 @@ export class Checkout extends Emitter {
     const root = doc.createElement('div');
     root.className = 'paytrust-checkout';
     root.setAttribute('aria-live', 'polite');
+    applyAppearance(root, this.options.appearance);
     container.append(root);
     this.root = root;
 
     let config;
     try {
-      config = await this.client.loadConfig();
+      config = await this.client.loadConfig({ amount: this.options.amount, installments: this.options.installments });
     } catch (err) {
       const error = err instanceof CheckoutError ? err : new CheckoutError('config_unavailable', 'Não foi possível carregar o checkout.');
       root.textContent = error.message;
@@ -85,7 +124,10 @@ export class Checkout extends Emitter {
     this.config = config;
     this.mode = config.mode;
 
-    const offered = availableMethods(config);
+    this.cardEntries = cardGatewayEntries(config, this.options.cardGateways);
+    this.cardOrder = this.cardEntries.map((e) => e.gateway);
+    this.cardIndex = 0;
+    const offered = availableMethods(config, { cardGateways: this.options.cardGateways });
     this.methods = this.options.methods.filter((m) => offered.includes(m));
     if (this.methods.length === 0) {
       const error = new CheckoutError('no_payment_methods', 'Nenhum meio de pagamento disponível. A loja precisa conectar um gateway no painel da PayTrust.');
@@ -95,20 +137,25 @@ export class Checkout extends Emitter {
     }
 
     this._render();
-    const ready = this.methods.includes('card') ? this.bridge.mount(this.cardPanel) : Promise.resolve();
-    if (this.options.appearance && this.bridge) {
-      ready.then(() => this.bridge.post(ToFrame.Style, this.options.appearance)).catch(() => {});
-    }
     this.selectMethod(this.options.defaultMethod && this.methods.includes(this.options.defaultMethod) ? this.options.defaultMethod : this.methods[0]);
 
-    try {
-      await ready;
-    } catch (err) {
-      const error = new CheckoutError(err.code ?? 'frame_error', err.message);
-      this.emit('error', error);
-      throw error;
+    if (this.methods.includes('card')) {
+      try {
+        await this._mountCardGateway();
+      } catch (err) {
+        // Nenhum gateway de cartão carregou: segue só com os outros métodos.
+        this.methods = this.methods.filter((m) => m !== 'card');
+        this.tabs.card?.remove();
+        this.panels.card?.remove();
+        if (this.methods.length === 0) {
+          this.emit('error', err);
+          throw err;
+        }
+        this.emit('warning', { code: 'card_unavailable', message: err.message });
+        this.selectMethod(this.methods[0]);
+      }
     }
-    this.emit('ready', { methods: [...this.methods], mode: this.mode });
+    this.emit('ready', { methods: [...this.methods], mode: this.mode, cardGateway: this.cardGateway ?? null });
     return this;
   }
 
@@ -155,16 +202,10 @@ export class Checkout extends Emitter {
 
     if (this.panels.card) {
       this.cardPanel = this.panels.card;
-      const Bridge = this.client.Bridge ?? FrameBridge;
-      this.bridge = new Bridge({
-        frameUrl: this.client.frameUrl,
-        publicKey: this.client.publicKey,
-        window: this.win,
-        onChange: (s) => {
-          this.state.card = s;
-          this.emit('change', { method: 'card', ...s });
-        },
-      });
+      this.cardFields = doc.createElement('div');
+      this.cardNote = doc.createElement('p');
+      this.cardNote.className = 'paytrust-hint paytrust-processor';
+      this.cardPanel.append(this.cardFields, this.cardNote);
     }
     if (this.panels.pix) {
       const p = doc.createElement('p');
@@ -189,12 +230,138 @@ export class Checkout extends Emitter {
     this.emit('method_change', { method });
   }
 
+  /** Gateway de cartão em uso (o token só vale nele). */
+  get cardGateway() {
+    return this.cardOrder?.[this.cardIndex];
+  }
+
+  /** Há outro gateway de cartão e ainda sobra tentativa neste pedido? */
+  get hasNextCardGateway() {
+    return Boolean(this.cardOrder && this.cardIndex + 1 < this.cardOrder.length && this.cardRetriesUsed < this.options.maxCardRetries);
+  }
+
+  async _mountCardGateway() {
+    let lastErr;
+    while (this.cardIndex < this.cardOrder.length) {
+      const id = this.cardOrder[this.cardIndex];
+      this.cardAdapter?.destroy();
+      this.cardAdapter = null;
+      this.cardFields.textContent = '';
+      this.state.card = { complete: false, empty: true, brand: null, errors: {} };
+      const publicValues = this.cardEntries[this.cardIndex].public_values;
+      try {
+        this.cardAdapter = await CARD_GATEWAYS[id].mount({
+          container: this.cardFields,
+          publicValues,
+          endpoints: this.client.endpoints,
+          fetch: this.client.fetch,
+          window: this.win,
+          document: this.win.document,
+          onChange: (s) => {
+            this.state.card = s;
+            this.emit('change', { method: 'card', gateway: id, ...s });
+          },
+        });
+        this.cardNote.textContent = `Cartão processado com segurança por ${CARD_GATEWAYS[id].label}.`;
+        this.emit('card_gateway', { gateway: id, hostedFields: CARD_GATEWAYS[id].hostedFields });
+        return id;
+      } catch (err) {
+        lastErr = err;
+        this.emit('warning', { code: 'card_gateway_unavailable', gateway: id, message: err.message });
+        this.cardIndex++;
+      }
+    }
+    throw new CheckoutError('card_unavailable', lastErr?.message ?? 'Nenhum gateway de cartão disponível.');
+  }
+
+  /**
+   * "Tentar outro cartão": troca os campos para o próximo gateway (o que a API indicou no pagamento
+   * recusado, ou o seguinte na ordem de custo) e descarta o cartão digitado. Só depois de uma recusa
+   * temporária (error.canRetryCard) e no máximo `maxCardRetries` vez(es) por checkout/pedido.
+   */
+  async useNextCardGateway(preferred) {
+    if (!this.hasNextCardGateway) throw new CheckoutError('no_next_card_gateway', 'Não há outro processador de cartão disponível.');
+    if (this.state.busy) throw new CheckoutError('busy', 'Já existe um pagamento em andamento.');
+    this.cardRetriesUsed++;
+    const target = preferred ?? this._nextHint;
+    const idx = target ? this.cardOrder.indexOf(target) : -1;
+    this.cardIndex = idx > this.cardIndex ? idx : this.cardIndex + 1;
+    this._nextHint = null;
+    this._clearRecovery();
+    const id = await this._mountCardGateway();
+    this.selectMethod('card');
+    this.emit('retry_card', { gateway: id });
+    return id;
+  }
+
+  /**
+   * Próximo gateway para "Tentar outro cartão". A API é quem manda (retry_allowed / next_card_gateway:
+   * 1ª tentativa de cartão do pedido, recusa temporária, gateway ainda não usado). Sem esses campos,
+   * vale a regra local: recusa temporária e o próximo da ordem de custo.
+   */
+  _nextCardGatewayFor(error) {
+    if (!this.hasNextCardGateway) return null;
+    const p = error.payment;
+    if (p && typeof p.retry_allowed === 'boolean') {
+      if (!p.retry_allowed) return null;
+      const hinted = p.next_card_gateway;
+      return hinted && this.cardOrder.indexOf(hinted) > this.cardIndex ? hinted : null;
+    }
+    return error.temporary ? this.cardOrder[this.cardIndex + 1] : null;
+  }
+
+  _clearRecovery() {
+    this.recoveryBox?.remove();
+    this.recoveryBox = null;
+  }
+
+  /** Opções depois de uma recusa: "Tentar outro cartão" (se permitido) e "Pagar com Pix" (se a loja tiver Pix). */
+  _renderRecovery(error) {
+    this._clearRecovery();
+    if (!this.options.showRecoveryOptions || !this.root) return;
+    const canPix = error.canUsePix;
+    if (!error.canRetryCard && !canPix) return;
+    const doc = this.win.document;
+    const box = doc.createElement('div');
+    box.className = 'paytrust-recovery';
+    box.setAttribute('role', 'group');
+    box.setAttribute('aria-label', 'Outras formas de concluir o pagamento');
+    const msg = doc.createElement('p');
+    msg.className = 'paytrust-recovery-message';
+    msg.textContent = error.message;
+    box.append(msg);
+    const actions = doc.createElement('div');
+    actions.className = 'paytrust-recovery-actions';
+    if (error.canRetryCard) {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      b.className = 'paytrust-recovery-retry';
+      b.textContent = 'Tentar outro cartão';
+      b.addEventListener('click', () => this.useNextCardGateway().catch((e) => this.emit('error', e)));
+      actions.append(b);
+    }
+    if (canPix) {
+      const b = doc.createElement('button');
+      b.type = 'button';
+      b.className = 'paytrust-recovery-pix';
+      b.textContent = 'Pagar com Pix';
+      b.addEventListener('click', () => {
+        this._clearRecovery();
+        this.selectMethod('pix');
+      });
+      actions.append(b);
+    }
+    box.append(actions);
+    this.root.append(box);
+    this.recoveryBox = box;
+  }
+
   focus(field = 'number') {
-    this.bridge?.post(ToFrame.Focus, { field });
+    this.cardAdapter?.focus(field);
   }
 
   clear() {
-    this.bridge?.post(ToFrame.Clear);
+    this.cardAdapter?.clear();
   }
 
   /**
@@ -209,13 +376,15 @@ export class Checkout extends Emitter {
     if (!this.methods.includes(method)) throw new CheckoutError('method_unavailable', `Método ${method} indisponível nesta loja.`);
 
     this._setBusy(true);
+    this._clearRecovery();
     try {
       const payload = await this._buildPayload(method, params);
       let payment;
       try {
         payment = await this.options.createPayment(payload);
       } catch (err) {
-        throw new CheckoutError(err?.code ?? 'create_payment_failed', err?.message || 'O servidor da loja não conseguiu criar o pagamento.', { cause: err });
+        const code = err?.code ?? 'create_payment_failed';
+        throw new CheckoutError(code, ORDER_MESSAGES[code] ?? (err?.message || 'O servidor da loja não conseguiu criar o pagamento.'), { cause: err });
       }
       if (!payment || typeof payment !== 'object' || !payment.status) {
         throw new CheckoutError('invalid_payment_response', 'createPayment precisa devolver o pagamento retornado pela API da PayTrust.');
@@ -223,6 +392,16 @@ export class Checkout extends Emitter {
       return await this._handlePayment(payment);
     } catch (err) {
       const error = err instanceof CheckoutError ? err : new CheckoutError('unexpected_error', err?.message || 'Erro inesperado.', { cause: err });
+      if (method === 'card') {
+        error.gateway = this.cardGateway;
+        error.temporary = SWITCHABLE_CODES.has(error.code) || TEMPORARY_CATEGORIES.has(error.category);
+        error.nextCardGateway = ORDER_BLOCKERS.has(error.code) ? null : this._nextCardGatewayFor(error);
+        error.canRetryCard = Boolean(error.nextCardGateway);
+        this._nextHint = error.nextCardGateway;
+      }
+      const pixAvailable = typeof error.payment?.pix_available === 'boolean' ? error.payment.pix_available : true;
+      error.canUsePix = this.methods.includes('pix') && method !== 'pix' && pixAvailable && !['order_already_paid', 'order_processing', 'order_in_progress'].includes(error.code);
+      if (method === 'card' && error.code !== 'invalid_card') this._renderRecovery(error);
       this.emit('error', error);
       throw error;
     } finally {
@@ -238,18 +417,18 @@ export class Checkout extends Emitter {
       ...(params.metadata ? { metadata: params.metadata } : {}),
     };
     if (method === 'card') {
-      const result = await this.bridge.tokenize({ customer: { document: params.customer?.document } });
-      if (!result?.ok) {
-        throw new CheckoutError(result?.error?.code ?? 'tokenization_failed', result?.error?.message ?? 'Não foi possível processar o cartão.', {
-          fields: result?.error?.fields,
-          failures: result?.error?.failures,
+      const gateway = this.cardGateway;
+      let result;
+      try {
+        result = await this.cardAdapter.tokenize({ customer: { document: params.customer?.document } });
+      } catch (err) {
+        throw new CheckoutError(err instanceof GatewayError ? err.code : 'tokenization_failed', err?.message || 'Não foi possível processar o cartão.', {
+          fields: err?.fields,
         });
       }
-      if (result.failures && Object.keys(result.failures).length) {
-        // Um ou mais gateways não tokenizaram; o pagamento segue com os outros, só sem fallback para eles.
-        this.emit('warning', { code: 'partial_tokenization', failures: result.failures });
-      }
-      return { ...base, installments: params.installments ?? 1, card: result.card };
+      const { token, ...summary } = result;
+      const card = Object.fromEntries(Object.entries(summary).filter(([, v]) => v !== undefined && v !== null && v !== ''));
+      return { ...base, installments: params.installments ?? 1, card: { ...card, tokens: { [gateway]: token } } };
     }
     if (method === 'pix') {
       return { ...base, pix: params.pix ?? {} };
@@ -373,7 +552,7 @@ export class Checkout extends Emitter {
 
   destroy() {
     this.win.clearTimeout(this._pollTimer);
-    this.bridge?.destroy();
+    this.cardAdapter?.destroy();
     this.root?.remove();
     this.root = null;
     this.removeAllListeners();

@@ -61,9 +61,9 @@
 
 <script src="/config.js"></script>
 <script>
-  // Carrega o SDK do "CDN" da PayTrust (outra origem).
+  // Carrega o SDK do "CDN" da PayTrust.
   const s = document.createElement('script');
-  s.src = window.SANDBOX.frameUrl.replace('/frame/v1/index.html', '/paytrust.js');
+  s.src = window.SANDBOX.sdkUrl;
   s.onload = iniciar;
   document.head.append(s);
 
@@ -80,7 +80,7 @@
   }
 
   async function iniciar() {
-    const paytrust = PayTrust(window.SANDBOX.publicKey, { apiUrl: window.SANDBOX.apiUrl, frameUrl: window.SANDBOX.frameUrl });
+    const paytrust = PayTrust(window.SANDBOX.publicKey, { apiUrl: window.SANDBOX.apiUrl, endpoints: window.SANDBOX.endpoints });
     let pedido = null;
 
     const checkout = paytrust.checkout({
@@ -96,19 +96,25 @@
         return body;
       },
       getPayment: (id) => fetch(`/api/pagamentos/${id}`).then((r) => r.json()),
+      amount: centavos(), // só para a PayTrust escolher o gateway de cartão mais barato; quem cobra o valor é o servidor
       appearance: { focusColor: '#ff9308', borderRadius: '10px' },
     });
 
-    checkout.on('ready', ({ methods, mode }) => {
+    checkout.on('ready', ({ methods, cardGateway }) => {
       $('pagar').disabled = false;
       document.body.dataset.ready = 'true';
       document.body.dataset.methods = methods.join(',');
     });
+    checkout.on('card_gateway', ({ gateway }) => (document.body.dataset.cardGateway = gateway));
     checkout.on('method_change', ({ method }) => ($('parcelas-wrap').hidden = method !== 'card'));
     checkout.on('change', (s) => document.body.dataset.cardComplete = String(s.complete));
     checkout.on('success', ({ payment }) => mostrar(`Pagamento aprovado (${payment.status}).`, 'ok', payment));
     checkout.on('pending', ({ payment }) => mostrar('Pix gerado. Pague com o app do banco.', '', payment));
-    checkout.on('error', (err) => mostrar(err.message, 'erro', { code: err.code, payment: err.payment, failures: err.failures }));
+    // Em recusa, o próprio checkout mostra "Tentar outro cartão" (só recusa temporária, 1 vez) e "Pagar com Pix".
+    checkout.on('error', (err) =>
+      mostrar(err.message, 'erro', { code: err.code, gateway: err.gateway, temporary: err.temporary, canRetryCard: err.canRetryCard, nextCardGateway: err.nextCardGateway, payment: err.payment }),
+    );
+    checkout.on('retry_card', () => mostrar('Digite o cartão de novo.'));
     checkout.on('warning', (w) => console.warn('[loja] aviso do checkout', w));
 
     await checkout.mount('#checkout');
@@ -117,8 +123,12 @@
       $('pagar').disabled = true;
       mostrar('Processando...');
       try {
-        const r = await fetch('/api/pedidos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: centavos() }) });
-        pedido = await r.json();
+        // Um pedido só: as novas tentativas (outro cartão, Pix) usam o mesmo número.
+        if (!pedido || pedido.amount !== centavos()) {
+          const r = await fetch('/api/pedidos', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ amount: centavos() }) });
+          pedido = await r.json();
+        }
+        document.body.dataset.pedido = pedido.id;
         await checkout.confirm({
           installments: Number($('parcelas').value),
           customer: { name: $('nome').value, email: $('email').value, document: $('cpf').value, phone: $('telefone').value },
