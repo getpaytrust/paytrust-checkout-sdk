@@ -3,3 +3,5 @@ dist/
 .env
 *.log
 test-results/
+.env.*
+!.env.example
